@@ -1,0 +1,8 @@
+{
+  "input": "dataset/marketing_requests.csv",
+  "dataset": "dataset",
+  "output": "output.csv",
+  "python_minimum": "3.10",
+  "model_provider": null,
+  "external_api_required": false
+}
