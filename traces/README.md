@@ -1,5 +1,5 @@
-# Scored-case execution traces
+# Scored agent traces
 
-`scored_cases.jsonl` contains one JSON object per scored request, in the same order as the generated `output.csv`. Each object records the request fields used for the decision, the exact decision fields emitted by the engine, supporting evidence references, and the automated integrity verdict.
+`scored_cases.jsonl` contains one compact execution trace for each of the 500 scored requests. Each record lists the deterministic planner's tool sequence, tool success summaries, evidence IDs, retrieval-to-decision source coverage, and a decision summary linked to the corresponding output CSV row.
 
-These are execution traces from the deterministic campaign agent. They are not exported ChatGPT/Codex/Claude coding-session transcripts.
+The trace records brief retrieval, cutoff-visible performance retrieval (including video-segment reports), A/B comparison retrieval, and conditional creative inspection. It excludes raw media bytes, credentials, and full local file paths. A zero-length `unretrieved_decision_evidence_ids` array means every evidence source cited by the plan was retrieved by a tool or is the originating request ID.

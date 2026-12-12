@@ -323,12 +323,21 @@ class EvidenceStore:
         self.conn.close()
 
 
-def _latest_limit(store, scope_id, ad_id, cutoff):
-    rows = store.rows("""
-        SELECT * FROM limitsdb.ad_limits
-        WHERE scope_id=? AND ad_id=? AND effective_on<=? AND reported_on<=?
-        ORDER BY effective_on DESC, reported_on DESC, limit_id DESC
-    """, (scope_id, ad_id, cutoff, cutoff))
+def _latest_limit(store, scope_id, ad_id, cutoff, retrieved_rows=None):
+    if retrieved_rows is None:
+        rows = store.rows("""
+            SELECT * FROM limitsdb.ad_limits
+            WHERE scope_id=? AND ad_id=? AND effective_on<=? AND reported_on<=?
+            ORDER BY effective_on DESC, reported_on DESC, limit_id DESC
+        """, (scope_id, ad_id, cutoff, cutoff))
+    else:
+        rows = [
+            row for row in retrieved_rows
+            if row.get("scope_id") == scope_id and row.get("ad_id") == ad_id
+            and row.get("effective_on") and row["effective_on"] <= cutoff
+            and row.get("reported_on") and row["reported_on"] <= cutoff
+        ]
+        rows.sort(key=lambda row: (row.get("effective_on") or "", row.get("reported_on") or "", row.get("limit_id") or ""), reverse=True)
     rows = [r for r in rows if "not approved" not in (r.get("reason") or "").lower()]
     return rows[0] if rows else None
 
@@ -472,9 +481,15 @@ def _best_ad_for_request(grouped, selected_allocations):
     return next(iter(grouped))[1] if grouped else None
 
 
-def _build_comparisons(store, req, delivery_ids, primary_by_delivery, secondary_by_delivery, cutoff, metrics_by_pair, allocations):
+def _build_comparisons(store, req, delivery_ids, primary_by_delivery, secondary_by_delivery, cutoff, metrics_by_pair, allocations, retrieved_rows=None):
     comparisons = []
-    if delivery_ids:
+    if retrieved_rows is not None:
+        delivery_set = set(delivery_ids)
+        tests = [row for row in retrieved_rows
+                 if row.get("delivery_id") in delivery_set
+                 and row.get("reported_on") and row["reported_on"] <= cutoff]
+        tests.sort(key=lambda row: (row.get("comparison_id") or "", row.get("arm_id") or ""))
+    elif delivery_ids:
         marks = ",".join("?" for _ in delivery_ids)
         tests = store.rows(f"SELECT * FROM testsdb.ab_tests WHERE delivery_id IN ({marks}) AND reported_on<=? ORDER BY comparison_id, arm_id", (*delivery_ids, cutoff))
     else:
@@ -669,32 +684,52 @@ def select_fixed_booking_option(options, budget, account_limit, market_limit=Non
         feasible.append(option)
     return max(feasible, key=lambda x: (int(x["outcomes"]), -float(x["spend"]))) if feasible else None
 
-def process_case(store, req):
+def process_case(store, req, evidence_context=None):
     case_id, cutoff = req["case_id"], req["as_of"]
-    scopes = store.rows("SELECT * FROM scopesdb.case_scopes WHERE case_id=?", (case_id,))
+    performance = (evidence_context or {}).get("query_performance", {}).get("data") if evidence_context is not None else None
+    if performance is not None:
+        # The agent's retrieval is the decision's source of truth. Do not silently
+        # fall back to independent database queries when a tool context is supplied.
+        required = ("scopes", "deliveries", "ads", "primary_reports", "secondary_reports",
+                    "ad_limits", "video_segment_reports")
+        missing = [key for key in required if key not in performance]
+        if missing:
+            raise ValueError(f"query_performance context missing required fields: {', '.join(missing)}")
+        scopes = performance["scopes"]
+        deliveries = performance["deliveries"]
+        ads = {a["ad_id"]: a for a in performance["ads"] if a.get("ad_id")}
+        primary_rows = performance["primary_reports"]
+        secondary_rows = performance["secondary_reports"]
+        segment_rows = performance["video_segment_reports"]
+        limit_rows = performance["ad_limits"]
+    else:
+        scopes = store.rows("SELECT * FROM scopesdb.case_scopes WHERE case_id=?", (case_id,))
+        deliveries = store.rows("""
+            SELECT d.*, s.country, s.region, s.audience, s.platform, s.channel, s.device, s.os,
+                   s.language, s.age_band, s.eligible, s.max_spend_usd AS scope_cap
+            FROM deliverydb.delivery_report d
+            JOIN scopesdb.case_scopes s ON s.scope_id=d.scope_id
+            WHERE s.case_id=? AND d.delivery_date<=?
+            ORDER BY d.delivery_date, d.delivery_id
+        """, (case_id, cutoff))
+        ad_ids = sorted({d["ad_id"] for d in deliveries if d.get("ad_id")})
+        if ad_ids:
+            marks = ",".join("?" for _ in ad_ids)
+            ads = {a["ad_id"]: a for a in store.rows(f"SELECT * FROM adsdb.ads WHERE ad_id IN ({marks})", ad_ids)}
+        else:
+            ads = {}
+        delivery_ids_for_query = [d["delivery_id"] for d in deliveries]
+        if delivery_ids_for_query:
+            marks = ",".join("?" for _ in delivery_ids_for_query)
+            primary_rows = store.rows(f"SELECT * FROM outcomesdb.outcome_reports WHERE delivery_id IN ({marks}) AND event=?", (*delivery_ids_for_query, req["success_event"]))
+            secondary_rows = store.rows(f"SELECT * FROM secondarydb.secondary_reports WHERE delivery_id IN ({marks}) AND metric=?", (*delivery_ids_for_query, req.get("secondary_metric") or "")) if req.get("secondary_metric") else []
+            segment_rows = store.rows(f"SELECT * FROM segmentsdb.video_segment_metrics WHERE delivery_id IN ({marks}) AND reported_on<=?", (*delivery_ids_for_query, cutoff))
+        else:
+            primary_rows, secondary_rows, segment_rows = [], [], []
+        limit_rows = None
+
     scope_map = {s["scope_id"]: s for s in scopes}
-    deliveries = store.rows("""
-        SELECT d.*, s.country, s.region, s.audience, s.platform, s.channel, s.device, s.os,
-               s.language, s.age_band, s.eligible, s.max_spend_usd AS scope_cap
-        FROM deliverydb.delivery_report d
-        JOIN scopesdb.case_scopes s ON s.scope_id=d.scope_id
-        WHERE s.case_id=? AND d.delivery_date<=?
-        ORDER BY d.delivery_date, d.delivery_id
-    """, (case_id, cutoff))
-    ad_ids = sorted({d["ad_id"] for d in deliveries if d.get("ad_id")})
-    if ad_ids:
-        marks = ",".join("?" for _ in ad_ids)
-        ads = {a["ad_id"]: a for a in store.rows(f"SELECT * FROM adsdb.ads WHERE ad_id IN ({marks})", ad_ids)}
-    else:
-        ads = {}
     delivery_ids = [d["delivery_id"] for d in deliveries]
-    if delivery_ids:
-        marks = ",".join("?" for _ in delivery_ids)
-        primary_rows = store.rows(f"SELECT * FROM outcomesdb.outcome_reports WHERE delivery_id IN ({marks}) AND event=?", (*delivery_ids, req["success_event"]))
-        secondary_rows = store.rows(f"SELECT * FROM secondarydb.secondary_reports WHERE delivery_id IN ({marks}) AND metric=?", (*delivery_ids, req.get("secondary_metric") or "")) if req.get("secondary_metric") else []
-        segment_rows = store.rows(f"SELECT * FROM segmentsdb.video_segment_metrics WHERE delivery_id IN ({marks}) AND reported_on<=?", (*delivery_ids, cutoff))
-    else:
-        primary_rows, secondary_rows, segment_rows = [], [], []
     primary_by_delivery, secondary_by_delivery, segments_by_delivery = defaultdict(list), defaultdict(list), defaultdict(list)
     for row in primary_rows: primary_by_delivery[row["delivery_id"]].append(row)
     for row in secondary_rows: secondary_by_delivery[row["delivery_id"]].append(row)
@@ -709,6 +744,11 @@ def process_case(store, req):
     limit_pct = float(req["secondary_limit_pct"]) if req.get("secondary_limit_pct") not in (None, "") else None
     minimum_outcomes = _parse_min_outcomes(req.get("question", ""))
     candidates, metrics, evidence = [], [], []
+    brief_data = (evidence_context or {}).get("get_campaign_brief", {}).get("data", {}) if evidence_context is not None else {}
+    if brief_data.get("text"):
+        brief_path = brief_data.get("path") or "campaign brief"
+        evidence.append({"source_id": req.get("campaign_id", case_id),
+                         "detail": f"Retrieved campaign brief ({brief_path}); SHA-256 {brief_data.get('sha256', 'not recorded')}."})
     aggregate = {}
     metric_by_delivery = {}
     secondary_metric_by_delivery = {}
@@ -735,7 +775,7 @@ def process_case(store, req):
             metric_by_delivery[delivery["delivery_id"]] = metric_row
             secondary_metric_by_delivery[delivery["delivery_id"]] = sec
         constraint = secondary_constraint_status(sec, req.get("secondary_metric"))
-        limit_row = _latest_limit(store, scope_id, ad_id, cutoff)
+        limit_row = _latest_limit(store, scope_id, ad_id, cutoff, retrieved_rows=limit_rows)
         ad_cap = dollar_cap_from_limit(limit_row)
         scope_cap = float(scope.get("max_spend_usd") or 0)
         # Zero remaining operational capacity is a hard stop; positive remaining_capacity is a unit count, not USD.
@@ -859,8 +899,10 @@ def process_case(store, req):
         primary_by_delivery_metric[d_id] = {"ad_id": delivery["ad_id"], "spend_usd": d_spend, "qualifying_outcomes": count, "primary": pm, "status": status}
         sr = _latest_secondary(secondary_by_delivery.get(d_id, []), cutoff)
         secondary_by_delivery_metric[d_id] = metric_status(sr, cutoff, operator, limit_pct) if req.get("secondary_metric") else {}
+    comparison_data = (evidence_context or {}).get("get_comparisons", {}).get("data", {}) if evidence_context is not None else {}
     comparisons = _build_comparisons(store, req, delivery_ids, primary_by_delivery_metric,
-                                     secondary_by_delivery_metric, cutoff, metrics, allocations)
+                                     secondary_by_delivery_metric, cutoff, metrics, allocations,
+                                     retrieved_rows=comparison_data.get("rows") if evidence_context is not None else None)
     recommendations = _make_creative_recommendations(store, req, grouped, ads, segments_by_delivery, allocations)
 
     selected_keys = {(a["scope"]["scope_id"], a["ad_variant_id"]) for a in allocations}

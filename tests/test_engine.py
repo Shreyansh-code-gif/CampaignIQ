@@ -159,3 +159,36 @@ def test_select_fixed_option_rejects_high_uninstall_and_chooses_bundle():
     ]
     selected = select_fixed_booking_option(options, 120, 10, 12)
     assert selected["name"] == "Two-market bundle"
+
+
+def test_process_case_uses_retrieved_tool_context_without_requerying_store():
+    import json
+    from engine import process_case
+
+    class NoQueryStore:
+        def rows(self, *args, **kwargs):
+            raise AssertionError("decision engine must use retrieved tool context")
+
+    request = {
+        "case_id": "case_1", "campaign_id": "campaign_1", "as_of": "2026-12-05",
+        "success_event": "purchase", "budget_usd": 20, "objective": "max_confirmed_outcomes",
+        "question": "Where should the remaining budget go?", "secondary_metric": None,
+        "secondary_operator": "<=", "secondary_limit_pct": None,
+    }
+    context = {
+        "query_performance": {"data": {
+            "scopes": [{"scope_id": "scope_1", "region": "West", "eligible": 1, "max_spend_usd": 50}],
+            "deliveries": [{"delivery_id": "delivery_1", "scope_id": "scope_1", "delivery_date": "2026-12-01", "ad_id": "ad_1", "spend_usd": 10}],
+            "ads": [{"ad_id": "ad_1", "ad_copy": "Try it today", "cta": "Order now", "media_path": ""}],
+            "primary_reports": [{"report_id": "outcome_1", "delivery_id": "delivery_1", "event": "purchase", "stage": "outcome", "reported_on": "2026-12-02", "settles_on": "2026-12-03", "count": 2, "measurement_definition": "Final unique qualifying outcomes."}],
+            "secondary_reports": [], "ad_limits": [], "video_segment_reports": [],
+        }},
+        "get_comparisons": {"data": {"rows": []}},
+    }
+
+    row = process_case(NoQueryStore(), request, evidence_context=context)
+
+    allocations = json.loads(row["allocations_json"])
+    evidence = json.loads(row["evidence_refs_json"])
+    assert allocations == [{"ad_variant_id": "ad_1", "scope": {"scope_id": "scope_1"}, "allocation_usd": 20.0}]
+    assert {item["source_id"] for item in evidence} >= {"scope_1", "delivery_1", "outcome_1", "ad_1"}

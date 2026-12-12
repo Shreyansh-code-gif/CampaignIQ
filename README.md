@@ -1,96 +1,130 @@
-# CampaignIQ
+# CampaignIQ — HackerRank Orchestrate December 2026
 
-**Evidence-driven marketing campaign intelligence engine** built with Python and SQLite.
+**A tool-using campaign decision agent with a deterministic evidence and allocation engine.**
 
-CampaignIQ turns campaign requests and structured marketing evidence into auditable budget-allocation decisions. It supports objective-aware candidate ranking, shared scope limits, ad-level spending caps, cutoff-aware outcome selection, A/B-test evidence summaries, and constrained creative recommendations.
+CampaignIQ helps a marketing agency decide which ads to fund, where to run them, and how to use each client's remaining budget. It retrieves campaign briefs and cutoff-visible performance evidence, checks available A/B comparisons, inspects relevant creative metadata and readable on-asset text, then produces a structured campaign plan.
 
-> This repository contains the engine and its tests. It does **not** include the HackerRank challenge dataset or private evaluation inputs. CampaignIQ is a deterministic rules-based implementation, not a hosted LLM agent.
-
-## What it does
-
-- Selects outcome evidence using request dates, event definitions, and evidence authority.
-- Distinguishes measured zero from pending or unavailable secondary metrics.
-- Allocates budgets against shared scope caps and ad-specific USD limits.
-- Supports cost-per-outcome, net-value, and confirmed-outcome objectives.
-- Treats zero remaining capacity as a hard stop and handles indivisible commitments where supported.
-- Summarizes supported A/B-test evidence and proposes experiments for explicit test requests.
-- Produces structured CSV output and a machine-checkable audit report.
+> The orchestrator is deterministic and makes no LLM/API calls. This keeps the run reproducible and free of model-token costs. It is an agent workflow with explicit tools, not a hosted autonomous LLM agent.
 
 ## Architecture
 
 ```text
-Request CSV + SQLite evidence stores
-                |
-                v
-       Evidence selection layer
-                |
-                v
-     Campaign decision engine
-                |
-                v
-       Allocation + analysis
-                |
-                v
-        Structured CSV output
-                |
-                v
-      Independent policy audit
+Marketing request
+       |
+       v
+Campaign Orchestrator Agent
+       |
+       +---- get_campaign_brief
+       |
+       +---- query_performance (as_of cutoff)
+       |
+       +---- get_comparisons
+       |
+       +---- inspect_creative (when relevant)
+       |
+       v
+Existing campaign decision engine
+       |
+       +---- evidence selection and metric aggregation
+       +---- objective-aware allocation and constraint checks
+       +---- comparison findings / proposed tests
+       +---- creative recommendations
+       |
+       v
+output.csv + per-case JSONL traces
+       |
+       v
+Evidence-aware evaluator
 ```
 
-The runtime uses Python's standard library and SQLite. It makes no model-provider or external API calls. The human-readable decision policy is in [`prompts/decision_policy.md`](prompts/decision_policy.md); no LLM prompt is executed.
+The agent uses one orchestrator rather than multiple separately deployed agents. This avoids unnecessary coordination and preserves the tested Python decision engine. Required tool failures stop the case before a decision is made; the evaluator verifies that every final evidence reference is covered by the recorded retrieval trace or the originating request ID.
 
-## Repository layout
+## Tool surface
 
-- `main.py` — command-line entry point.
-- `orchestrator/engine.py` — evidence retrieval, decision logic, and CSV writer.
-- `evaluation/evaluate.py` — structural and allocation-policy audit tool.
-- `tests/` — regression tests.
-- `docs/` — implementation notes and output contract.
-- `prompts/` — documented decision policy.
-- `config.example.json` — example non-secret configuration.
+- `get_campaign_brief` — retrieves the matching campaign brief by `campaign_id`.
+- `query_performance` — retrieves case scopes, cutoff-visible deliveries, outcome and secondary reports, effective ad limits, and video-segment reports.
+- `get_comparisons` — retrieves cutoff-visible A/B test arms for the case's deliveries.
+- `inspect_creative` — retrieves ad copy, CTA, media paths, and local OCR from image assets or sampled video frames when `tesseract` and (for video) `ffmpeg` are installed.
+
+The creative inspector is intentionally conservative: OCR and file metadata do not establish object identity, scene meaning, brand safety, or visual approval. If the local OCR tools are unavailable, it falls back to metadata and ad copy. The deterministic decision engine continues to use the supplied creative metadata and video-segment metrics for its existing supported recommendations.
+
+## What the decision engine does
+
+- Selects outcome evidence using event definitions, reporting dates, settlement dates, and evidence authority.
+- Keeps confirmed zero, pending, unavailable, and partial-window states distinct.
+- Calculates cost per outcome, net value, and confirmed outcome counts.
+- Enforces eligible scopes, shared spend caps, ad-specific USD caps, zero remaining capacity, and secondary-metric limits.
+- Handles signed indivisible booking blocks and full-budget alternatives where the request and account records support them.
+- Summarizes completed A/B comparisons and proposes a follow-up test when the request calls for one.
+- Emits evidence source IDs and a concise rationale.
 
 ## Requirements
 
 - Python 3.10+
 - Runtime: Python standard library only
-- Development tests: `pip install -r requirements-dev.txt`
+- Tests: `python -m pip install -r requirements-dev.txt`
+- Optional local creative OCR: `tesseract`; video frame extraction additionally uses `ffmpeg` and `ffprobe`.
 
-## Run
+## Run the agent
 
-The engine expects a request CSV and a directory containing the corresponding SQLite evidence databases. These inputs are not distributed in this repository.
-
-```bash
-python main.py --input /path/to/marketing_requests.csv --dataset /path/to/dataset --output output.csv
-```
-
-## Test
+From the challenge repository root, with the supplied `dataset/` directory beside `code/`:
 
 ```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest -q tests
+python main.py --input dataset/marketing_requests.csv --dataset dataset --output output.csv --trace traces/scored_cases.jsonl
 ```
 
-The included regression suite was run locally: **20 tests passed**.
+The agent writes one output row and one JSONL trace per request. The CSV is generated directly by the engine; do not hand-edit or post-process rows.
 
-## Audit generated output
+## Evaluate the run
 
 ```bash
-python evaluation/evaluate.py   --input /path/to/marketing_requests.csv   --dataset /path/to/dataset   --output output.csv   --report evaluation/evaluation.md
+python evaluation/evaluate.py --input dataset/marketing_requests.csv --dataset dataset --output output.csv --traces traces/scored_cases.jsonl --report evaluation/evaluation.md
 ```
 
-The evaluator checks output structure, case coverage, JSON-array parsing, positive allocations, budget reconciliation, eligible scope membership, shared scope caps, ad-specific dollar caps, zero remaining capacity, and recorded secondary-limit breaches. These checks assess integrity and allocation-policy constraints; they are **not** a prediction of any hidden competition score and do not validate every campaign narrative or independently establish statistical significance.
+The evaluator checks:
 
-## Reproducibility and evaluation notes
+1. Exact output header, row count, and case coverage.
+2. JSON-array structure for all five JSON columns.
+3. Budget reconciliation and positive finite allocations.
+4. Eligible scopes and ads with cutoff-visible deliveries.
+5. Shared scope caps, ad-specific USD caps, and zero remaining capacity.
+6. Confirmed passing secondary metrics for funded candidates.
+7. Evidence source IDs, report dates, settlement states, and `as_of` cutoffs.
+8. Completed A/B comparison IDs and arms against the SQLite records.
+9. Per-case agent tool traces, case/campaign/cutoff identity, successful required tool calls, and linkage between trace summaries and output rows.
+10. Evidence handoff coverage: every output source ID must appear in the retrieved tool evidence IDs or the originating request ID.
 
-The prepared challenge run processed 500 scored requests in 1.53 seconds (Python 3.13.5; peak RSS approximately 100 MB). The run used zero LLM calls, zero model tokens, and zero external API calls. The evaluator reported 500/500 case-level integrity/policy checks passing for that prepared output. These results describe that run and its supplied inputs; they do not imply a hidden-test score or a guarantee on other datasets.
+A PASS is an automated integrity/evidence/policy result. It is not a hidden-score estimate or a guarantee that every campaign recommendation is optimal.
 
-## Known limitations
+## Tests
 
-- Deterministic rules do not provide the broad semantic interpretation of a language model.
-- Image/video pixels are not decoded. Creative recommendations rely on ad metadata and recorded video-segment metrics; visual details such as SKU appearance, crop, or approval are not independently verified.
-- Automated audit checks focus on data integrity and allocation constraints, not hidden scoring, complete narrative quality, or statistical significance.
-- Reproducing the original challenge run requires the relevant request CSV and SQLite evidence files, which are intentionally not included here.
+```bash
+python -m pytest -q
+```
 
-## Challenge context
+## Prepared run results
 
-CampaignIQ originated as a solution to the December 2026 HackerRank Orchestrate campaign-analysis challenge. This public repository is a portfolio presentation of the implementation; it does not include challenge datasets or claim an independently verified competition result.
+- Scored requests processed: 500
+- Automated evaluator: 500/500 PASS
+- Evidence references checked: 7,758 valid; 0 invalid
+- Agent traces: 500/500 matched
+- Retrieval coverage gaps: 0 across all 500 cases
+- Video-segment reports retrieved: 146
+- Sample allocation sets: 37/37 match the supplied worked examples order-independently
+- Sample creative recommendation arrays: 37/37 exact matches
+- Sample comparison arrays: 30/37 exact matches
+- Unit tests: 33 passed
+- LLM/model calls: 0; model tokens: 0; model/API cost: USD 0.00
+
+These results describe the prepared run and the supplied inputs. They do not establish a hidden HackerRank score.
+
+## Limitations
+
+- No LLM is used; language-heavy requests outside the implemented rules may need further reasoning coverage.
+- OCR only extracts readable text. It does not perform semantic visual understanding or independently verify product identity, placement suitability, or visual compliance.
+- The evaluator checks evidence provenance, cutoffs, output integrity, policy constraints, and trace-to-output evidence coverage; it does not independently prove statistical significance or judge every narrative claim.
+- The original challenge dataset is intentionally not included in `code.zip`; provide the authorized kickoff inputs to reproduce the run.
+
+## Submission integrity
+
+The package excludes the supplied dataset, generated `output.csv`, `.git/`, caches, credentials, and unrelated files. The generated `output.csv` and transcript archive are separate submission artifacts.
